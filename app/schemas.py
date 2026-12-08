@@ -171,3 +171,18 @@ class VerificationDeferred(BaseModel):
     station_code: str
     missing_hours: list[str]
     effective_batch_id: int | None
+
+
+class VerificationOutOfRange(BaseModel):
+    """暂缓核准：回包必须给出的数值超出 JSON 数字字段（float64）可表示范围。
+
+    ``affected_hours`` 列出涉及时次，服务不返回任何评分结论或反例数值，
+    避免把溢出后的 NaN/Infinity/空字段当作核验结果。
+    """
+
+    status: Literal["value_out_of_range"]
+    station_code: str
+    hour_count: int
+    affected_hours: list[str]
+    reason: str
+    effective_batch_id: int | None

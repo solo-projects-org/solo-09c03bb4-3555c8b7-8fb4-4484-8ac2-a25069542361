@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import json
-import math
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, HTTPException
@@ -11,7 +10,6 @@ from starlette.responses import JSONResponse
 
 from . import crps as crps_mod
 from . import database as db
-from .config import ABS_TOL, REL_TOL
 from .schemas import (
     BatchAcceptedOut,
     BatchOut,
@@ -23,6 +21,7 @@ from .schemas import (
     ObservationOut,
     VerificationApproved,
     VerificationDeferred,
+    VerificationOutOfRange,
     VerificationRejected,
     VerificationRequest,
 )
@@ -228,24 +227,16 @@ def list_effective_observations(station_code: str) -> list[ObservationOut]:
 
 # ---------------- verification ----------------
 
-def _covers(inner_lo: float, inner_hi: float, outer_lo: float, outer_hi: float) -> bool:
-    """Whether closed interval [inner_lo, inner_hi] is covered by the draft."""
-    lower_ok = inner_lo >= outer_lo or math.isclose(
-        inner_lo, outer_lo, abs_tol=ABS_TOL, rel_tol=REL_TOL
-    )
-    upper_ok = inner_hi <= outer_hi or math.isclose(
-        inner_hi, outer_hi, abs_tol=ABS_TOL, rel_tol=REL_TOL
-    )
-    return lower_ok and upper_ok
-
-
 @app.post(
     "/stations/{station_code}/verifications",
-    response_model=VerificationApproved | VerificationRejected | VerificationDeferred,
+    response_model=VerificationApproved
+    | VerificationRejected
+    | VerificationDeferred
+    | VerificationOutOfRange,
 )
 def verify(
     station_code: str, payload: VerificationRequest
-) -> VerificationApproved | VerificationRejected | VerificationDeferred:
+) -> VerificationApproved | VerificationRejected | VerificationDeferred | VerificationOutOfRange:
     station = _station_or_404(station_code)
 
     conn = db.get_connection()
@@ -290,8 +281,11 @@ def verify(
         )
 
     # One verification run only ever reads the same effective batch snapshot.
-    reachable = [
-        crps_mod.reachable_hour(
+    # All bounds are computed in exact rational arithmetic and are invariant
+    # to member ordering; aggregation is a plain mean of the independent
+    # hourly extrema.
+    analyses = [
+        crps_mod.analyze_hour(
             hour,
             effective[hour][0],
             effective[hour][1],
@@ -300,60 +294,117 @@ def verify(
         )
         for hour in hours
     ]
-    n = len(reachable)
-    d_min = sum(r.min_diff for r in reachable) / n
-    d_max = sum(r.max_diff for r in reachable) / n
+    n = len(analyses)
+    d_min = crps_mod.average_exact([a.min_ext.diff for a in analyses])
+    d_max = crps_mod.average_exact([a.max_ext.diff for a in analyses])
+    draft_lo_d = crps_mod.to_exact(payload.draft_lower)
+    draft_hi_d = crps_mod.to_exact(payload.draft_upper)
 
-    draft_lo, draft_hi = payload.draft_lower, payload.draft_upper
-    if _covers(d_min, d_max, draft_lo, draft_hi):
+    covered, low_escapes, high_escapes = crps_mod.coverage_verdict(
+        d_min, d_max, draft_lo_d, draft_hi_d
+    )
+
+    def _finite_json(value: object) -> float | None:
+        """Exact rational -> finite JSON float64, or None when the field cannot hold it."""
+        return crps_mod.json_float(value)  # type: ignore[arg-type]
+
+    def _out_of_range_hours(ext_values: list[tuple[str, object]]) -> list[str]:
+        return [h for h, v in ext_values if _finite_json(v) is None]
+
+    d_min_out = _finite_json(d_min)
+    d_max_out = _finite_json(d_max)
+
+    def _bound_overflow_hours() -> list[str]:
+        """Hours whose own min/max diff cannot be held by a JSON float."""
+        return sorted({
+            a.hour_utc
+            for a in analyses
+            if _finite_json(a.min_ext.diff) is None
+            or _finite_json(a.max_ext.diff) is None
+        })
+
+    if covered:
+        if d_min_out is None or d_max_out is None:
+            return VerificationOutOfRange(
+                status="value_out_of_range",
+                station_code=station,
+                hour_count=n,
+                affected_hours=_bound_overflow_hours() or list(hours),
+                reason=(
+                    "可达平均区间的回包数值超出 JSON 数字字段可表示范围"
+                    "（float64），按规则暂缓核准；请核对涉及时次的流量量级。"
+                ),
+                effective_batch_id=batch_id,
+            )
+
         return VerificationApproved(
             status="approved",
             station_code=station,
             hour_count=n,
-            draft_interval=[draft_lo, draft_hi],
-            reachable_interval=[d_min, d_max],
+            draft_interval=[payload.draft_lower, payload.draft_upper],
+            reachable_interval=[d_min_out, d_max_out],  # type: ignore[list-item]
         )
 
-    # Build counterexamples: hourly flow picks whose average diff escapes the
-    # draft. Each side below is a full, internally consistent assignment.
+    # Not covered: emit a full internally consistent assignment on one
+    # escaping side. The lower side wins when both sides escape; the verdict
+    # flags are produced by the same tolerance predicate as the cover test,
+    # so the reported average is guaranteed to escape the draft beyond tol.
+    assert low_escapes or high_escapes
+    use_min_side = low_escapes
+    side_aggregate = d_min if use_min_side else d_max
+    side = [(a, a.min_ext if use_min_side else a.max_ext) for a in analyses]
+
+    # Every counterexample reply carries reachable_interval (both aggregates)
+    # plus one crps_a/crps_b/diff triple per hour, so all of those values must
+    # be finite JSON floats before we can produce the verdict.
+    affected: list[str] = []
+    if d_min_out is None or d_max_out is None:
+        affected.extend(_bound_overflow_hours())
+    if _finite_json(side_aggregate) is None:
+        affected.extend(a.hour_utc for a, _ in side)
+    for a, ext in side:
+        if any(_finite_json(v) is None for v in (ext.crps_a, ext.crps_b, ext.diff)):
+            affected.append(a.hour_utc)
+
+    if affected:
+        return VerificationOutOfRange(
+            status="value_out_of_range",
+            station_code=station,
+            hour_count=n,
+            affected_hours=sorted(set(affected)),
+            reason=(
+                "反例回包必须提供的 CRPS、分差或可达区间数值超出 JSON 数字字段"
+                "可表示范围（float64）；按规则指出涉及时次并暂缓核准，未输出评分结论。"
+            ),
+            effective_batch_id=batch_id,
+        )
+
     counterexamples: list[HourCounterexample] = []
-    average_diff: float
-    low_escapes = not (d_min >= draft_lo or math.isclose(
-        d_min, draft_lo, abs_tol=ABS_TOL, rel_tol=REL_TOL
-    ))
-    if low_escapes:
-        average_diff = d_min
-        for r in reachable:
-            counterexamples.append(
-                HourCounterexample(
-                    hour_utc=r.hour_utc,
-                    observed_value=r.y_at_min,
-                    observation_interval=[r.lower, r.upper],
-                    crps_a=r.crps_a_at_min,
-                    crps_b=r.crps_b_at_min,
-                    diff=r.min_diff,
-                )
+    for a, ext in side:
+        crps_a_out = _finite_json(ext.crps_a)
+        crps_b_out = _finite_json(ext.crps_b)
+        diff_out = _finite_json(ext.diff)
+        assert crps_a_out is not None and crps_b_out is not None and diff_out is not None
+        counterexamples.append(
+            HourCounterexample(
+                hour_utc=a.hour_utc,
+                observed_value=ext.y,
+                observation_interval=[a.lower, a.upper],
+                crps_a=crps_a_out,
+                crps_b=crps_b_out,
+                diff=diff_out,
             )
-    else:
-        average_diff = d_max
-        for r in reachable:
-            counterexamples.append(
-                HourCounterexample(
-                    hour_utc=r.hour_utc,
-                    observed_value=r.y_at_max,
-                    observation_interval=[r.lower, r.upper],
-                    crps_a=r.crps_a_at_max,
-                    crps_b=r.crps_b_at_max,
-                    diff=r.max_diff,
-                )
-            )
+        )
+
+    average_diff = _finite_json(side_aggregate)
+    assert average_diff is not None and d_min_out is not None and d_max_out is not None
 
     return VerificationRejected(
         status="counterexample",
         station_code=station,
         hour_count=n,
-        draft_interval=[draft_lo, draft_hi],
-        reachable_interval=[d_min, d_max],
+        draft_interval=[payload.draft_lower, payload.draft_upper],
+        reachable_interval=[d_min_out, d_max_out],
         counterexamples=counterexamples,
         average_diff=average_diff,
     )
